@@ -1,15 +1,15 @@
 """
 Извлечение текста из PDF/DOCX и парсинг строк бухгалтерской отчётности.
-Использует PyMuPDF с координатами слов для точного разбора таблиц.
+Использует HTML-парсинг (BeautifulSoup) для точного извлечения таблиц из PDF.
 """
 import re
 from io import BytesIO
-from collections import defaultdict
 
 import fitz  # PyMuPDF
 import pytesseract
 from PIL import Image
 from docx import Document
+from bs4 import BeautifulSoup
 
 # Коды строк, которые ищем в отчёте (РСБУ)
 KNOWN_CODES = {
@@ -59,54 +59,52 @@ def parse_number(token: str):
     except ValueError:
         return None
 
-def extract_from_pdf_by_coordinates(data: bytes):
-    """Разбирает PDF, читая слова по их координатам X и Y."""
+def extract_from_pdf_html(data: bytes):
+    """Разбирает PDF через извлечение HTML-таблиц (самый надежный способ для 1С)."""
     found = {}
     try:
         doc = fitz.open(stream=data, filetype="pdf")
         for page in doc:
-            # Получаем список слов с координатами (x0, y0, x1, y1, word, ...)
-            words = page.get_text("words")
+            html = page.get_text("html")
+            soup = BeautifulSoup(html, 'lxml')
             
-            # Группируем слова по строкам (по оси Y, с допуском в 3 пикселя)
-            lines = defaultdict(list)
-            for w in words:
-                y_key = round(w[1] / 3) * 3
-                lines[y_key].append(w)
-            
-            for y_key in sorted(lines.keys()):
-                # Внутри строки сортируем слова слева направо (по оси X)
-                line_words = sorted(lines[y_key], key=lambda w: w[0])
+            for tr in soup.find_all('tr'):
+                tds = tr.find_all('td')
+                if not tds:
+                    continue
                 
-                # Ищем код (4 цифры) в первых 3-х словах строки
+                cells = [td.get_text(strip=True) for td in tds]
+                
                 code = None
                 code_idx = -1
-                for i, w in enumerate(line_words[:3]):
-                    text = w[4].strip()
-                    if text in KNOWN_CODES:
-                        code = text
+                
+                # Ищем код в ячейках
+                for i, cell in enumerate(cells):
+                    if cell in KNOWN_CODES:
+                        code = cell
                         code_idx = i
                         break
                 
                 if code and code not in found:
-                    name_parts = []
-                    numbers = []
+                    name = ""
+                    if code_idx > 0:
+                        # Ищем текст названия (обычно слева от кода)
+                        for j in range(code_idx - 1, -1, -1):
+                            if cells[j] and not cells[j].isdigit():
+                                name = cells[j]
+                                break
                     
-                    # Смотрим на слова после кода
-                    for w in line_words[code_idx+1:]:
-                        text = w[4].strip()
-                        # Если это число — добавляем в список чисел
-                        num = parse_number(text)
-                        # Отсекаем случаи, когда название показателя содержит цифры (например, "НДС 20%")
-                        if num is not None and not any(c.isalpha() for c in text):
-                            numbers.append(num)
-                        elif not numbers: # Если числа еще не начались — это текст названия
-                            name_parts.append(text)
-                            
-                    name = " ".join(name_parts).strip()
                     if not name:
                         name = TEMPLATE.get(code, "")
                         
+                    numbers = []
+                    # Числа собираем из ячеек справа от кода
+                    for cell in cells[code_idx+1:]:
+                        num = parse_number(cell)
+                        if num is not None:
+                            numbers.append(num)
+                    
+                    # Если нашли числа — сохраняем
                     if numbers:
                         found[code] = {
                             'code': code,
@@ -116,7 +114,7 @@ def extract_from_pdf_by_coordinates(data: bytes):
                             'p3': numbers[2] if len(numbers) > 2 else None,
                         }
     except Exception as e:
-        print(f"PDF Extraction error: {e}")
+        print(f"HTML Extraction error: {e}")
     return found
 
 def extract_text_from_docx(data: bytes) -> str:
@@ -131,10 +129,10 @@ def parse_financial_lines(data: bytes, filename: str) -> list[dict]:
     found = {}
     
     if filename.lower().endswith('.pdf'):
-        # Используем умный парсер по координатам
-        found = extract_from_pdf_by_coordinates(data)
+        # Пытаемся прочитать как HTML-таблицу
+        found = extract_from_pdf_html(data)
         
-        # Если нашли слишком мало строк, значит это скан. Запускаем OCR.
+        # Если нашли мало строк, значит это скан. Запускаем OCR.
         if len(found) < 5:
             with fitz.open(stream=data, filetype="pdf") as doc:
                 for page in doc:
