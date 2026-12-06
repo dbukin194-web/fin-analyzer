@@ -50,12 +50,8 @@ if uploaded and ss.data is None:
     with st.spinner("Извлекаю текст и парсинг строк..."):
         try:
             raw = uploaded.read()
-            if uploaded.name.lower().endswith('.pdf'):
-                text = extract_text_from_pdf(raw)
-            else:
-                text = extract_text_from_docx(raw)
-
-            ss.data = parse_financial_lines(text)
+            ss.data = parse_financial_lines(raw, uploaded.name)
+            
             st.success(
                 f"✅ Распознано строк: {len(ss.data)}. "
                 "Проверьте значения и при необходимости отредактируйте."
@@ -163,4 +159,4 @@ if ss.results:
                 use_container_width=True,
             )
         except ImportError:
-            st.caption("Excel-экспорт недоступен (нет openpyxl).")
+            st.caption("Excel-экспорт недоступен.")
