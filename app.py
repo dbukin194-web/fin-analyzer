@@ -5,8 +5,6 @@ import pandas as pd
 import streamlit as st
 
 from parsers import (
-    extract_text_from_pdf,
-    extract_text_from_docx,
     parse_financial_lines,
     TEMPLATE,
 )
