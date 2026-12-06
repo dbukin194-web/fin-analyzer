@@ -1,11 +1,12 @@
 """
 Извлечение текста из PDF/DOCX и парсинг строк бухгалтерской отчётности.
-Поддерживает сканы (OCR через Tesseract) и текстовые PDF.
+Использует pdfplumber для текстовых PDF (лучше читает таблицы) и Tesseract для сканов.
 """
 import re
 from io import BytesIO
 
-import fitz  # PyMuPDF
+import pdfplumber
+import fitz  # PyMuPDF (оставляем для сканов)
 import pytesseract
 from PIL import Image
 from docx import Document
@@ -25,7 +26,6 @@ KNOWN_CODES = {
     '4100', '4200', '4300',
 }
 
-# Шаблон для ручного заполнения, если строка не найдена
 TEMPLATE = {
     '1110': 'Нематериальные активы',
     '1150': 'Основные средства',
@@ -63,36 +63,7 @@ TEMPLATE = {
     '4300': 'ЧДП от финансовых операций',
 }
 
-
-def extract_text_from_pdf(data: bytes) -> str:
-    """Текстовые PDF читаем напрямую; для сканов запускаем OCR постранично."""
-    text_parts = []
-    with fitz.open(stream=data, filetype="pdf") as doc:
-        for page_num, page in enumerate(doc, 1):
-            page_text = page.get_text().strip()
-            if len(page_text) > 50:
-                text_parts.append(page_text)
-            else:
-                # Скан или изображение — OCR
-                pix = page.get_pixmap(dpi=250)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                ocr_text = pytesseract.image_to_string(img, lang="rus+eng")
-                text_parts.append(ocr_text)
-    return "\n".join(text_parts)
-
-
-def extract_text_from_docx(data: bytes) -> str:
-    """DOCX: параграфы + таблицы."""
-    doc = Document(BytesIO(data))
-    parts = [p.text for p in doc.paragraphs]
-    for table in doc.tables:
-        for row in table.rows:
-            parts.append(" | ".join(cell.text for cell in row.cells))
-    return "\n".join(parts)
-
-
 def parse_number(token: str):
-    """Парсит число в русской нотации: '1 234,56', '(1234)', '-1234'."""
     if not token:
         return None
     s = str(token).strip()
@@ -109,57 +80,105 @@ def parse_number(token: str):
     except ValueError:
         return None
 
+def extract_tables_from_pdf(data: bytes):
+    """Умное извлечение таблиц из PDF через pdfplumber."""
+    found = {}
+    try:
+        with pdfplumber.open(BytesIO(data)) as pdf:
+            for page in pdf.pages:
+                tables = page.extract_tables()
+                for table in tables:
+                    for row in table:
+                        if not row: continue
+                        # Ищем код в первых двух колонках
+                        code = None
+                        for cell in row[:2]:
+                            if cell and str(cell).strip() in KNOWN_CODES:
+                                code = str(cell).strip()
+                                break
+                        
+                        if code and code not in found:
+                            # Собираем числа из оставшихся ячеек
+                            numbers = []
+                            for cell in row:
+                                if cell and cell != code:
+                                    val = parse_number(cell)
+                                    if val is not None:
+                                        numbers.append(val)
+                            
+                            # Имя показателя (ищем самую длинную текстовую ячейку)
+                            name_candidates = [str(c).strip() for c in row if c and not str(c).strip().isdigit()]
+                            name = max(name_candidates, key=len) if name_candidates else TEMPLATE.get(code, "")
 
-def parse_financial_lines(text: str) -> list[dict]:
-    """
-    Возвращает список словарей: {code, name, p1, p2, p3}.
-    Для баланса: p1 — на начало периода 1, p2 — конец периода 1/начало 2, p3 — конец периода 2.
-    Для ОФР/ОДДС: p1 — период 1, p2 — период 2.
-    """
-    lines = text.split("\n")
-    found: dict[str, dict] = {}
+                            if numbers:
+                                found[code] = {
+                                    'code': code,
+                                    'name': name[:120],
+                                    'p1': numbers[0] if len(numbers) > 0 else None,
+                                    'p2': numbers[1] if len(numbers) > 1 else None,
+                                    'p3': numbers[2] if len(numbers) > 2 else None,
+                                }
+    except Exception as e:
+        print(f"pdfplumber error: {e}")
+    return found
 
-    for line in lines:
-        if not line.strip():
-            continue
-        # Ищем 4-значный код в строке
-        for match in re.finditer(r'\b(\d{4})\b', line):
-            code = match.group(1)
-            if code not in KNOWN_CODES or code in found:
-                continue
+def extract_text_from_docx(data: bytes) -> str:
+    doc = Document(BytesIO(data))
+    parts = [p.text for p in doc.paragraphs]
+    for table in doc.tables:
+        for row in table.rows:
+            parts.append(" | ".join(cell.text for cell in row.cells))
+    return "\n".join(parts)
 
-            rest = line[match.end():]
+def parse_financial_lines(data: bytes, filename: str) -> list[dict]:
+    found = {}
+    
+    if filename.lower().endswith('.pdf'):
+        # Сначала пробуем умный парсер таблиц
+        found = extract_tables_from_pdf(data)
+        
+        # Если pdfplumber не нашел таблиц (возможно, это скан), запускаем OCR
+        if len(found) < 5:
+            with fitz.open(stream=data, filetype="pdf") as doc:
+                for page in doc:
+                    pix = page.get_pixmap(dpi=250)
+                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    text = pytesseract.image_to_string(img, lang="rus+eng")
+                    # Простой парсинг текста (как было раньше)
+                    for line in text.split("\n"):
+                        for match in re.finditer(r'\b(\d{4})\b', line):
+                            code = match.group(1)
+                            if code in KNOWN_CODES and code not in found:
+                                raw_numbers = re.findall(r'\(?\d[\d\s\xa0]*(?:[.,]\d+)?\)?', line)
+                                parsed = [parse_number(t) for t in raw_numbers]
+                                parsed = [v for v in parsed if v is not None]
+                                if parsed:
+                                    found[code] = {
+                                        'code': code, 'name': TEMPLATE.get(code, ''),
+                                        'p1': parsed[0] if len(parsed) > 0 else None,
+                                        'p2': parsed[1] if len(parsed) > 1 else None,
+                                        'p3': parsed[2] if len(parsed) > 2 else None,
+                                    }
+    else:
+        text = extract_text_from_docx(data)
+        # Старый текстовый парсер для DOCX
+        for line in text.split("\n"):
+            for match in re.finditer(r'\b(\d{4})\b', line):
+                code = match.group(1)
+                if code in KNOWN_CODES and code not in found:
+                    raw_numbers = re.findall(r'\(?\d[\d\s\xa0]*(?:[.,]\d+)?\)?', line)
+                    parsed = [parse_number(t) for t in raw_numbers]
+                    parsed = [v for v in parsed if v is not None]
+                    if parsed:
+                        found[code] = {
+                            'code': code, 'name': TEMPLATE.get(code, ''),
+                            'p1': parsed[0] if len(parsed) > 0 else None,
+                            'p2': parsed[1] if len(parsed) > 1 else None,
+                            'p3': parsed[2] if len(parsed) > 2 else None,
+                        }
 
-            # Имя строки — буквы до первого числа
-            name_match = re.match(
-                r'[\s|]*([А-ЯЁA-Za-z][А-Яа-яЁёA-Za-z\s\-\.\(\)]*)', rest
-            )
-            name = name_match.group(1).strip() if name_match else ""
-            if name_match:
-                rest = rest[name_match.end():]
-
-            # Числа после имени
-            raw_numbers = re.findall(r'\(?\d[\d\s\xa0]*(?:[.,]\d+)?\)?', rest)
-            parsed = [parse_number(t) for t in raw_numbers]
-            parsed = [v for v in parsed if v is not None]
-
-            if not parsed:
-                continue
-
-            found[code] = {
-                'code': code,
-                'name': name[:120] or TEMPLATE.get(code, ''),
-                'p1': parsed[0] if len(parsed) > 0 else None,
-                'p2': parsed[1] if len(parsed) > 1 else None,
-                'p3': parsed[2] if len(parsed) > 2 else None,
-            }
-
-    # Дозаполняем пропущенные коды из шаблона
     for code, name in TEMPLATE.items():
         if code not in found:
-            found[code] = {
-                'code': code, 'name': name,
-                'p1': None, 'p2': None, 'p3': None,
-            }
+            found[code] = {'code': code, 'name': name, 'p1': None, 'p2': None, 'p3': None}
 
     return sorted(found.values(), key=lambda x: x['code'])
