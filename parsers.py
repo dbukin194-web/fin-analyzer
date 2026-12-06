@@ -1,10 +1,11 @@
 """
 Извлечение текста из PDF/DOCX и парсинг строк бухгалтерской отчётности.
-Использует HTML-парсинг (BeautifulSoup) для точного извлечения таблиц из PDF.
+Умный парсер: ищет HTML-теги таблиц, если их нет — использует pdfplumber с сохранением макета.
 """
 import re
 from io import BytesIO
 
+import pdfplumber
 import fitz  # PyMuPDF
 import pytesseract
 from PIL import Image
@@ -60,25 +61,23 @@ def parse_number(token: str):
         return None
 
 def extract_from_pdf_html(data: bytes):
-    """Разбирает PDF через извлечение HTML-таблиц (самый надежный способ для 1С)."""
+    """Разбирает PDF, если в нем есть скрытые HTML-теги (как в 1С)."""
     found = {}
     try:
         doc = fitz.open(stream=data, filetype="pdf")
+        full_text = ""
         for page in doc:
-            html = page.get_text("html")
-            soup = BeautifulSoup(html, 'lxml')
-            
+            full_text += page.get_text("text") + "\n"
+        
+        if "<table" in full_text:
+            soup = BeautifulSoup(full_text, 'lxml')
             for tr in soup.find_all('tr'):
                 tds = tr.find_all('td')
-                if not tds:
-                    continue
-                
+                if not tds: continue
                 cells = [td.get_text(strip=True) for td in tds]
                 
                 code = None
                 code_idx = -1
-                
-                # Ищем код в ячейках
                 for i, cell in enumerate(cells):
                     if cell in KNOWN_CODES:
                         code = cell
@@ -88,23 +87,24 @@ def extract_from_pdf_html(data: bytes):
                 if code and code not in found:
                     name = ""
                     if code_idx > 0:
-                        # Ищем текст названия (обычно слева от кода)
-                        for j in range(code_idx - 1, -1, -1):
-                            if cells[j] and not cells[j].isdigit():
-                                name = cells[j]
-                                break
+                        name = cells[code_idx - 1]
+                        if not name:
+                            name = cells[code_idx - 2] if code_idx > 1 else ""
                     
                     if not name:
                         name = TEMPLATE.get(code, "")
                         
                     numbers = []
-                    # Числа собираем из ячеек справа от кода
                     for cell in cells[code_idx+1:]:
-                        num = parse_number(cell)
-                        if num is not None:
+                        if not cell or cell == '-':
+                            numbers.append(None)
+                        else:
+                            num = parse_number(cell)
                             numbers.append(num)
                     
-                    # Если нашли числа — сохраняем
+                    while numbers and numbers[-1] is None:
+                        numbers.pop()
+                        
                     if numbers:
                         found[code] = {
                             'code': code,
@@ -115,6 +115,61 @@ def extract_from_pdf_html(data: bytes):
                         }
     except Exception as e:
         print(f"HTML Extraction error: {e}")
+    return found
+
+def extract_from_pdf_text(data: bytes):
+    """Резервный метод: разбирает текст с сохранением пробелов (макета)."""
+    found = {}
+    try:
+        with pdfplumber.open(BytesIO(data)) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text(layout=True)
+                if not text: continue
+                
+                lines = text.split('\n')
+                for line in lines:
+                    match = re.search(r'(?<!\d)(\d{4})(?!\d)', line)
+                    if not match: continue
+                    
+                    code = match.group(1)
+                    if code not in KNOWN_CODES: continue
+                    if code in found: continue
+                    
+                    name_part = line[:match.start()].strip()
+                    name = re.sub(r'^[\d\s.,]+', '', name_part).strip()
+                    if not name:
+                        name_part = line[match.end():].strip()
+                        name = re.sub(r'^[\d\s.,]+', '', name_part).strip()
+                        
+                    if not name:
+                        name = TEMPLATE.get(code, "")
+                        
+                    numbers_part = line[match.end():].strip()
+                    raw_cols = re.split(r'\s{2,}', numbers_part)
+                    
+                    numbers = []
+                    for col in raw_cols:
+                        if not col: continue
+                        if set(col.strip()) <= set('- '):
+                            numbers.append(None)
+                        else:
+                            num = parse_number(col)
+                            if num is not None:
+                                numbers.append(num)
+                    
+                    while numbers and numbers[-1] is None:
+                        numbers.pop()
+                        
+                    if numbers:
+                        found[code] = {
+                            'code': code,
+                            'name': name[:120],
+                            'p1': numbers[0] if len(numbers) > 0 else None,
+                            'p2': numbers[1] if len(numbers) > 1 else None,
+                            'p3': numbers[2] if len(numbers) > 2 else None,
+                        }
+    except Exception as e:
+        print(f"Text extraction error: {e}")
     return found
 
 def extract_text_from_docx(data: bytes) -> str:
@@ -129,10 +184,11 @@ def parse_financial_lines(data: bytes, filename: str) -> list[dict]:
     found = {}
     
     if filename.lower().endswith('.pdf'):
-        # Пытаемся прочитать как HTML-таблицу
         found = extract_from_pdf_html(data)
         
-        # Если нашли мало строк, значит это скан. Запускаем OCR.
+        if len(found) < 5:
+            found = extract_from_pdf_text(data)
+            
         if len(found) < 5:
             with fitz.open(stream=data, filetype="pdf") as doc:
                 for page in doc:
@@ -170,7 +226,6 @@ def parse_financial_lines(data: bytes, filename: str) -> list[dict]:
                             'p3': parsed[2] if len(parsed) > 2 else None,
                         }
 
-    # Дозаполняем пустые строки из шаблона
     for code, name in TEMPLATE.items():
         if code not in found:
             found[code] = {'code': code, 'name': name, 'p1': None, 'p2': None, 'p3': None}
